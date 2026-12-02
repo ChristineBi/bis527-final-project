@@ -12,6 +12,7 @@ params:
   out_dir: "data/shared/networks_r"
   results_dir: "data/shared/results_r"
   n_placebos: 19
+  n_swap_placebos: 199
 ---
 
 ```{r setup, include = FALSE}
@@ -33,6 +34,8 @@ matrices, as in `3_Implementation_Notes.pdf`, Sections 1.1 to 1.4:
 - **placebo networks** (1.5): regions shuffled within each state;
 - **models** (Section 2): M0 and M1 negative binomial models, fitted on
   2014–2021, used to predict 2022, and compared with the placebos.
+- **nationwide swaps** (Section 8): a second kind of placebo that keeps
+  each region's neighbor count but drops the state constraint.
 
 Inputs:
 
@@ -787,4 +790,162 @@ out_r(do.call(rbind, lapply(names(fits), function(nm) {
              se = co[, 2], row.names = NULL)
 })), "coefficients.csv")
 list.files(params$results_dir)
+```
+
+## 8. Nationwide degree-preserving swaps
+
+The within-state placebos in Section 6 always link a region to regions in
+its own state. Their Z then shares the state's year-to-year swings, which
+M1 does not absorb (it has a fixed state effect and one linear trend), so a
+placebo can predict 2022 well without any real neighbor information. That
+may be why the real networks do not beat their placebos on T.
+
+This section uses a second kind of placebo with no state constraint. Each
+placebo starts from the real network and repeatedly swaps the ends of two
+random links: a–b and c–d become a–d and c–b. A swap is skipped if it would
+link a region to itself or create a link that already exists. Every region
+keeps exactly its own number of neighbors, but the neighbors can be
+anywhere in Brazil. We run 10 swaps per link from a new seed for each
+placebo.
+
+The two kinds of placebo answer different questions:
+
+- **within state:** do the real neighbors beat random regions in the same
+  state?
+- **nationwide swaps:** do the real neighbors beat random regions anywhere?
+  This is the easier null to beat. If the real network beats it but not the
+  within-state placebos, the extra information may only be same-state
+  similarity, not spread between neighbors.
+
+For a fair comparison, both kinds get `r params$n_swap_placebos` placebos
+per network here (Section 7 used `r params$n_placebos` within-state
+placebos). This takes about 2 minutes.
+
+```{r swap-placebo}
+swap_placebo <- function(A, seed, swaps_per_link = 10) {
+  set.seed(seed)
+  e <- which(upper.tri(A) & A == 1, arr.ind = TRUE)
+  m <- nrow(e)
+  for (it in seq_len(swaps_per_link * m)) {
+    k <- sample.int(m, 2)
+    a <- e[k[1], 1]; b <- e[k[1], 2]
+    c <- e[k[2], 1]; d <- e[k[2], 2]
+    if (runif(1) < 0.5) { tmp <- c; c <- d; d <- tmp }  # either pairing
+    # propose a-d and c-b; skip self-links and existing links
+    if (a == d || c == b || A[a, d] == 1 || A[c, b] == 1) next
+    A[a, b] <- A[b, a] <- 0
+    A[c, d] <- A[d, c] <- 0
+    A[a, d] <- A[d, a] <- 1
+    A[c, b] <- A[b, c] <- 1
+    e[k[1], ] <- c(a, d)
+    e[k[2], ] <- c(c, b)
+  }
+  A
+}
+
+# Share of a network's links that join two different states.
+cross_state_share <- function(A, uf) {
+  p <- which(upper.tri(A) & A == 1, arr.ind = TRUE)
+  mean(uf[p[, 1]] != uf[p[, 2]])
+}
+
+# Toy check: swaps keep every node's degree on the six-node toy network.
+toy_s <- swap_placebo(toy, 1)
+stopifnot(isSymmetric(toy_s), all(diag(toy_s) == 0),
+          identical(rowSums(toy_s), rowSums(toy)))
+"swap toy test passes"
+```
+
+```{r fit-swaps}
+n_swap <- params$n_swap_placebos
+swap_real <- list(border = A_border, knn = A_knn)
+swap_model <- c(border = "M1 border", knn = "M1 k-NN")
+
+swap_null <- do.call(rbind, lapply(names(swap_real), function(nm) {
+  A <- swap_real[[nm]]
+  do.call(rbind, lapply(c("within state", "nationwide swaps"), function(method) {
+    do.call(rbind, lapply(seq_len(n_swap), function(k) {
+      if (method == "within state") {
+        A_p <- make_placebo(A, uf_all, k)
+        stopifnot(identical(unname(sort(rowSums(A_p))),
+                            unname(sort(rowSums(A)))))
+      } else {
+        A_p <- swap_placebo(A, 10000 + k)
+        stopifnot(identical(rowSums(A_p), rowSums(A)))  # same region, same count
+      }
+      stopifnot(isSymmetric(A_p), all(diag(A_p) == 0))
+      d <- fit_predict(A_p / rowSums(A_p), TRUE)$diag
+      data.frame(network = nm, method = method, seed = k,
+                 changed_share = changed_share(A_p, A),
+                 cross_state_share = cross_state_share(A_p, uf_all),
+                 converged = d$converged, score_2022 = d$score_2022,
+                 T = m0_score[["main"]] - d$score_2022, gamma = d$gamma)
+    }))
+  }))
+}))
+table(swap_null$network, swap_null$method, swap_null$converged)
+```
+
+```{r swap-results}
+swap_results <- do.call(rbind, lapply(names(swap_real), function(nm) {
+  real_d <- fits[[swap_model[[nm]]]]$diag
+  real_T <- m0_score[["main"]] - real_d$score_2022
+  do.call(rbind, lapply(c("within state", "nationwide swaps"), function(method) {
+    nl <- swap_null[swap_null$network == nm & swap_null$method == method, ]
+    data.frame(network = nm, placebo = method, placebos = nrow(nl),
+               real_cross_state = cross_state_share(swap_real[[nm]], uf_all),
+               placebo_cross_state = median(nl$cross_state_share),
+               changed_share = median(nl$changed_share),
+               real_gamma = real_d$gamma,
+               placebo_gamma = median(nl$gamma),
+               gamma_rank_p = rank_p(real_d$gamma, nl$gamma),
+               real_T = real_T,
+               placebo_T = median(nl$T),
+               T_rank_p = rank_p(real_T, nl$T))
+  }))
+}))
+
+swap_results |>
+  knitr::kable(digits = 3, caption = sprintf(
+    "Real M1 versus %d placebos of each kind (placebo columns are medians)",
+    n_swap))
+```
+
+How to read it:
+
+- **cross_state:** the share of links joining two states, in the real
+  network and in the median placebo. Within-state placebos keep the real
+  share; nationwide swaps raise it.
+- **changed_share:** the share of real links that the median placebo
+  replaced.
+- **gamma_rank_p / T_rank_p:** one-sided rank p, (1 + number of placebos
+  at least as large as the real value) / (1 + `r n_swap`). With
+  `r n_swap` placebos the smallest possible value is
+  `r round(1 / (1 + n_swap), 3)`.
+- If T_rank_p is small for nationwide swaps but large within state, the
+  within-state placebos were predicting 2022 through same-state
+  information. Adding state-by-year effects to M1 would test that directly.
+
+```{r swap-plot, fig.height = 6, fig.width = 10}
+op <- par(mfrow = c(2, 2), mar = c(4, 9, 3, 1))
+for (stat in c("gamma", "T")) {
+  for (nm in names(swap_real)) {
+    nl <- swap_null[swap_null$network == nm, ]
+    r <- swap_results[swap_results$network == nm, paste0("real_", stat)][1]
+    boxplot(nl[[stat]] ~ factor(nl$method,
+                                c("within state", "nationwide swaps")),
+            horizontal = TRUE, las = 1, ylim = range(c(nl[[stat]], r)),
+            xlab = stat, ylab = "", col = "grey90",
+            main = paste(swap_model[[nm]], "-", stat))
+    abline(v = r, col = "#d95f02", lwd = 2)
+  }
+}
+par(op)
+```
+
+Boxes are the placebos; the orange line is the real network.
+
+```{r save-swaps}
+out_r(swap_null, "placebo_scores_swaps.csv")
+out_r(swap_results, "model_comparison_swaps.csv")
 ```
