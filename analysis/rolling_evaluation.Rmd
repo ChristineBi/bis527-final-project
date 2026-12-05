@@ -1,0 +1,437 @@
+---
+title: "Persistence baseline and rolling evaluation, 2022–2024"
+subtitle: "BIS 527: method sections 3.1, 4, 5 and 6"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  panel: "data/shared/region_panel.csv"
+  weights: "data/shared/networks_r/weights.rds"
+  nodes: "data/shared/networks_r/nodes.csv"
+  results_dir: "data/shared/results_r"
+  test_years: !r c(2022, 2023, 2024)
+  n_placebos: 199
+  n_boot: 2000
+  boot_seed: 527
+---
+
+```{r setup, include = FALSE}
+# Paths are relative to the repository root, not to analysis/.
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+This file adds the new parts of the final method to the midpoint analysis
+in `border_network.Rmd`:
+
+- **persistence forecast P** (method 3.1): predict each region's rate with
+  its rate from the year before. It has no parameters, so nothing is fitted;
+- **rolling evaluation** (method 4): for each test year 2022, 2023 and 2024,
+  M0 and M1 are fitted on 2014 up to the year before and used to predict the
+  test year. Z is standardized again with each training window;
+- **paired bootstrap** (method 5): 95% CIs for each WRMSE, for
+  D = WRMSE(P) − WRMSE(M0) and for T = WRMSE(M0) − WRMSE(M1);
+- **placebo tests for each test year** (method 6): the same 199 within-state
+  placebos and 199 nationwide swaps as `border_network.Rmd` Section 8, refit
+  for every test year.
+
+It only needs files that are in Git: `region_panel.csv`, and `weights.rds`
+and `nodes.csv` from `border_network.Rmd`. It does not need the boundaries
+or the database. Packages: `install.packages(c("dplyr", "MASS", "knitr"))`.
+The placebo part takes about 10 minutes.
+
+The placebo functions and seeds are copied from `border_network.Rmd`
+Sections 6 and 8, so the 2022 results here must match
+`model_comparison_swaps.csv`. The last check in Section 4 tests that.
+
+```{r packages}
+library(dplyr)
+```
+
+## 1. Data and networks
+
+```{r data}
+region_panel <- read.csv(params$panel,
+                         colClasses = c(health_region = "character")) |>
+  mutate(r = 1000 * Y / B, x = log1p(r))
+w <- readRDS(params$weights)
+W_real <- list(border = w$main$W_border, knn = w$main$W_knn)
+nodes <- read.csv(params$nodes, colClasses = c(health_region = "character"))
+
+codes <- rownames(W_real$border)
+stopifnot(identical(codes, rownames(W_real$knn)),
+          identical(codes, nodes$health_region),
+          all(abs(rowSums(W_real$border) - 1) < 1e-12),
+          all(abs(rowSums(W_real$knn) - 1) < 1e-12))
+uf_all <- nodes$uf
+A_real <- lapply(W_real, function(W) (W > 0) * 1)
+years <- sort(unique(region_panel$year))
+stopifnot(identical(years, 2013:2024))
+
+# Region-by-year matrices in W's order. lag_x[i, t] = x_{i, t-1}.
+i_row <- match(region_panel$health_region, codes)
+j_col <- match(region_panel$year, years)
+to_matrix <- function(v) {
+  m <- matrix(NA_real_, length(codes), length(years),
+              dimnames = list(codes, years))
+  m[cbind(i_row, j_col)] <- v
+  m
+}
+x_mat <- to_matrix(region_panel$x)
+lag_x <- cbind(NA, x_mat[, -length(years)])
+colnames(lag_x) <- years
+
+c(regions = length(codes), border_edges = sum(A_real$border) / 2,
+  knn_edges = sum(A_real$knn) / 2)
+```
+
+## 2. Models and scores
+
+`model_data()` is `border_network.Rmd`'s function with the test year as an
+argument: rows run from 2014 to the test year, and Z uses the mean and SD of
+the training years (2014 to the test year minus one).
+
+```{r model-functions}
+model_data <- function(W, test_year) {
+  nbr <- W %*% lag_x
+  region_panel |>
+    mutate(own_lag = lag_x[cbind(i_row, j_col)],
+           nbr = nbr[cbind(i_row, j_col)],
+           trend = year - 2014) |>
+    filter(year >= 2014, year <= test_year) |>
+    mutate(train = year < test_year,
+           Z = (nbr - mean(nbr[train])) / sd(nbr[train]))
+}
+
+# Birth-weighted RMSE of rates per 1,000 live births (method eq. 11).
+wrmse <- function(r, r_hat, B) sqrt(sum(B * (r - r_hat)^2) / sum(B))
+
+# Fit on 2014 to test_year - 1, predict test_year. Returns the predicted
+# rate per region (in W's order) and, for M1, gamma.
+fit_predict <- function(W, with_z, test_year) {
+  d <- model_data(W, test_year)
+  f <- if (with_z) {
+    Y ~ own_lag + Z + uf + trend + offset(log(B))
+  } else {
+    Y ~ own_lag + uf + trend + offset(log(B))
+  }
+  fit <- MASS::glm.nb(f, data = d[d$train, ])
+  test <- d[!d$train, ]
+  test <- test[match(codes, test$health_region), ]
+  mu <- unname(predict(fit, newdata = test, type = "response"))
+  stopifnot(all(is.finite(mu)), all(mu >= 0))
+  out <- list(r_hat = 1000 * mu / test$B, converged = fit$converged,
+              theta = fit$theta, n_train = sum(d$train))
+  if (with_z) {
+    co <- summary(fit)$coefficients["Z", ]
+    out$gamma <- co[["Estimate"]]
+    out$gamma_se <- co[["Std. Error"]]
+    out$wald_p <- co[["Pr(>|z|)"]]
+  }
+  out
+}
+
+# Persistence forecast P (method eq. 5): last year's rate, nothing fitted.
+persistence <- function(test_year) {
+  k <- match(test_year, years)
+  r_mat <- to_matrix(region_panel$r)
+  unname(r_mat[, k - 1])
+}
+
+# One-sided rank p: (1 + #{placebo >= real}) / (1 + number of placebos).
+rank_p <- function(real, null) (1 + sum(null >= real)) / (1 + length(null))
+```
+
+## 3. Real networks, each test year
+
+```{r fit-real}
+truth <- function(test_year) {
+  d <- region_panel[region_panel$year == test_year, ]
+  d[match(codes, d$health_region), ]
+}
+
+real <- lapply(params$test_years, function(ty) {
+  m0 <- fit_predict(W_real$border, FALSE, ty)  # M0 does not use W
+  m1 <- lapply(W_real, fit_predict, with_z = TRUE, test_year = ty)
+  list(year = ty, truth = truth(ty), P = persistence(ty), M0 = m0,
+       M1_border = m1$border, M1_knn = m1$knn)
+})
+names(real) <- params$test_years
+stopifnot(all(sapply(real, function(x)
+  c(x$M0$converged, x$M1_border$converged, x$M1_knn$converged))))
+
+# Predictions in long form: one row per region, test year and model.
+predictions <- do.call(rbind, lapply(real, function(x) {
+  do.call(rbind, lapply(c("P", "M0", "M1_border", "M1_knn"), function(m) {
+    r_hat <- if (m == "P") x$P else x[[m]]$r_hat
+    data.frame(test_year = x$year, model = m, health_region = codes,
+               uf = x$truth$uf, Y = x$truth$Y, B = x$truth$B,
+               r = x$truth$r, r_hat = r_hat)
+  }))
+}))
+```
+
+## 4. Scores and paired bootstrap
+
+For each test year, the same 2,000 resamples of the 450 regions are used for
+all four forecasts, so the CIs of the differences account for the
+correlation between the models' errors (method 5). Predictions are held
+fixed and nothing is refitted. The CIs show how much the scores depend on
+which regions are in the test year, not uncertainty in the fitted
+coefficients, and they treat regions as independent.
+
+```{r bootstrap}
+models <- c("P", "M0", "M1_border", "M1_knn")
+
+scores_of <- function(x, idx) {
+  t <- x$truth[idx, ]
+  s <- c(P = wrmse(t$r, x$P[idx], t$B),
+         M0 = wrmse(t$r, x$M0$r_hat[idx], t$B),
+         M1_border = wrmse(t$r, x$M1_border$r_hat[idx], t$B),
+         M1_knn = wrmse(t$r, x$M1_knn$r_hat[idx], t$B))
+  c(s,
+    D = s[["P"]] - s[["M0"]],                       # > 0: M0 beats P
+    T_border = s[["M0"]] - s[["M1_border"]],        # > 0: M1 beats M0
+    T_knn = s[["M0"]] - s[["M1_knn"]],
+    T_P_border = s[["P"]] - s[["M1_border"]],       # > 0: M1 beats P
+    T_P_knn = s[["P"]] - s[["M1_knn"]])
+}
+
+set.seed(params$boot_seed)
+n <- length(codes)
+boot <- do.call(rbind, lapply(real, function(x) {
+  b <- t(replicate(params$n_boot, scores_of(x, sample.int(n, n, replace = TRUE))))
+  data.frame(test_year = x$year, draw = seq_len(params$n_boot), b)
+}))
+
+stats <- names(scores_of(real[[1]], seq_len(n)))
+summary_table <- do.call(rbind, lapply(real, function(x) {
+  est <- scores_of(x, seq_len(n))
+  b <- boot[boot$test_year == x$year, ]
+  data.frame(test_year = x$year, statistic = stats, estimate = est[stats],
+             ci_low = sapply(stats, function(s) quantile(b[[s]], 0.025)),
+             ci_high = sapply(stats, function(s) quantile(b[[s]], 0.975)),
+             row.names = NULL)
+}))
+
+# Error reduction 100 T / WRMSE(M0) (method 4.3) and the same against P.
+summary_table <- summary_table |>
+  group_by(test_year) |>
+  mutate(base = case_when(
+           grepl("^T_P_", statistic) ~ estimate[statistic == "P"],
+           grepl("^T_", statistic) ~ estimate[statistic == "M0"],
+           statistic == "D" ~ estimate[statistic == "M0"],
+           TRUE ~ NA_real_),
+         pct = 100 * estimate / base) |>
+  ungroup() |>
+  select(-base)
+
+summary_table |>
+  mutate(`95% CI` = sprintf("(%.4f, %.4f)", ci_low, ci_high),
+         `% of baseline` = ifelse(is.na(pct), "", sprintf("%+.2f%%", pct))) |>
+  select(test_year, statistic, estimate, `95% CI`, `% of baseline`) |>
+  knitr::kable(digits = 4, caption = paste(
+    "WRMSE of each forecast, D = P − M0, T = M0 − M1 and T_P = P − M1,",
+    "with paired bootstrap 95% CIs"))
+```
+
+How to read it:
+
+- **P, M0, M1_border, M1_knn:** WRMSE in cases per 1,000 live births, lower
+  is better.
+- **D > 0:** M0 predicts better than carrying last year's rate forward.
+- **T > 0:** adding the neighbor index improves on M0. A CI that includes 0
+  means the change is within what the choice of regions alone can produce.
+- **T_P > 0:** M1 predicts better than the persistence forecast. It equals
+  D + T.
+
+The 2022 scores must match the midpoint results.
+
+```{r check-2022}
+mc <- read.csv(file.path(params$results_dir, "model_comparison.csv"))
+s22 <- scores_of(real[["2022"]], seq_len(n))
+stopifnot(abs(s22[["M0"]] - mc$score_2022[mc$model == "M0"]) < 1e-8,
+          abs(s22[["M1_border"]] - mc$score_2022[mc$model == "M1 border"]) < 1e-8,
+          abs(s22[["M1_knn"]] - mc$score_2022[mc$model == "M1 k-NN"]) < 1e-8)
+"2022 scores match model_comparison.csv"
+```
+
+## 5. Placebo tests, each test year
+
+The placebos are made exactly as in `border_network.Rmd`: within-state
+relabeling with seeds 1 to 199, and nationwide degree-preserving swaps
+with seeds 10001 to 10199. The same placebo networks are used in every
+test year; only the training window changes.
+
+```{r placebo-functions}
+make_placebo <- function(A, uf, seed) {
+  set.seed(seed)
+  perm <- seq_along(uf)
+  for (s in unique(uf)) {
+    idx <- which(uf == s)
+    perm[idx] <- idx[sample.int(length(idx))]  # sample(idx) fails if length 1
+  }
+  A_p <- A[perm, perm]
+  dimnames(A_p) <- dimnames(A)  # keep the original labels
+  A_p
+}
+
+swap_placebo <- function(A, seed, swaps_per_link = 10) {
+  set.seed(seed)
+  e <- which(upper.tri(A) & A == 1, arr.ind = TRUE)
+  m <- nrow(e)
+  for (it in seq_len(swaps_per_link * m)) {
+    k <- sample.int(m, 2)
+    a <- e[k[1], 1]; b <- e[k[1], 2]
+    c <- e[k[2], 1]; d <- e[k[2], 2]
+    if (runif(1) < 0.5) { tmp <- c; c <- d; d <- tmp }  # either pairing
+    # propose a-d and c-b; skip self-links and existing links
+    if (a == d || c == b || A[a, d] == 1 || A[c, b] == 1) next
+    A[a, b] <- A[b, a] <- 0
+    A[c, d] <- A[d, c] <- 0
+    A[a, d] <- A[d, a] <- 1
+    A[c, b] <- A[b, c] <- 1
+    e[k[1], ] <- c(a, d)
+    e[k[2], ] <- c(c, b)
+  }
+  A
+}
+```
+
+```{r make-placebos}
+designs <- c("within state", "nationwide swaps")
+placebo_W <- lapply(names(A_real), function(nm) {
+  A <- A_real[[nm]]
+  out <- lapply(designs, function(design) {
+    lapply(seq_len(params$n_placebos), function(k) {
+      A_p <- if (design == "within state") {
+        make_placebo(A, uf_all, k)
+      } else {
+        swap_placebo(A, 10000 + k)
+      }
+      stopifnot(isSymmetric(A_p), all(diag(A_p) == 0),
+                identical(unname(sort(rowSums(A_p))), unname(sort(rowSums(A)))))
+      A_p / rowSums(A_p)
+    })
+  })
+  names(out) <- designs
+  out
+})
+names(placebo_W) <- names(A_real)
+```
+
+```{r fit-placebos}
+placebo_scores <- do.call(rbind, lapply(real, function(x) {
+  ty <- x$year
+  m0_score <- wrmse(x$truth$r, x$M0$r_hat, x$truth$B)
+  p_score <- wrmse(x$truth$r, x$P, x$truth$B)
+  do.call(rbind, lapply(names(placebo_W), function(nm) {
+    do.call(rbind, lapply(designs, function(design) {
+      do.call(rbind, lapply(seq_len(params$n_placebos), function(k) {
+        f <- fit_predict(placebo_W[[nm]][[design]][[k]], TRUE, ty)
+        s <- wrmse(x$truth$r, f$r_hat, x$truth$B)
+        data.frame(test_year = ty, network = nm, design = design, seed = k,
+                   converged = f$converged, score = s,
+                   T = m0_score - s, T_P = p_score - s, gamma = f$gamma)
+      }))
+    }))
+  }))
+}))
+table(placebo_scores$test_year, placebo_scores$converged)
+```
+
+```{r placebo-results}
+placebo_results <- do.call(rbind, lapply(real, function(x) {
+  ty <- x$year
+  m0_score <- wrmse(x$truth$r, x$M0$r_hat, x$truth$B)
+  do.call(rbind, lapply(names(placebo_W), function(nm) {
+    f <- x[[paste0("M1_", nm)]]
+    real_T <- m0_score - wrmse(x$truth$r, f$r_hat, x$truth$B)
+    do.call(rbind, lapply(designs, function(design) {
+      nl <- placebo_scores[placebo_scores$test_year == ty &
+                             placebo_scores$network == nm &
+                             placebo_scores$design == design, ]
+      data.frame(test_year = ty, network = nm, design = design,
+                 placebos = nrow(nl), n_train = f$n_train,
+                 real_T = real_T, placebo_T = median(nl$T),
+                 T_rank_p = rank_p(real_T, nl$T),
+                 real_gamma = f$gamma, placebo_gamma = median(nl$gamma),
+                 gamma_rank_p = rank_p(f$gamma, nl$gamma),
+                 rate_ratio = exp(f$gamma),
+                 rr_low = exp(f$gamma - 1.96 * f$gamma_se),
+                 rr_high = exp(f$gamma + 1.96 * f$gamma_se),
+                 wald_p = f$wald_p)
+    }))
+  }))
+}))
+
+placebo_results |>
+  transmute(test_year, network, design, n_train, real_T, placebo_T,
+            T_rank_p, `rate ratio (95% CI)` =
+              sprintf("%.3f (%.3f–%.3f)", rate_ratio, rr_low, rr_high),
+            gamma_rank_p) |>
+  knitr::kable(digits = 4, caption = sprintf(
+    "Real M1 versus %d placebos of each design (placebo columns are medians)",
+    params$n_placebos))
+```
+
+How to read it:
+
+- **real_T, placebo_T:** the gain over M0 in the test year for the real
+  network and the median placebo.
+- **T_rank_p, gamma_rank_p:** one-sided rank p. With 199 placebos the
+  smallest possible value is 0.005. The rank of T is the same whether the
+  gain is measured against M0 or against P, because both subtract a constant
+  from every network's score.
+
+The 2022 rows must match `border_network.Rmd` Section 8.
+
+```{r check-swaps-2022}
+ms <- read.csv(file.path(params$results_dir, "model_comparison_swaps.csv"))
+chk <- merge(placebo_results[placebo_results$test_year == 2022, ], ms,
+             by.x = c("network", "design"), by.y = c("network", "placebo"))
+stopifnot(nrow(chk) == 4,
+          all(abs(chk$real_T.x - chk$real_T.y) < 1e-8),
+          all(abs(chk$placebo_T.x - chk$placebo_T.y) < 1e-8),
+          all(chk$T_rank_p.x == chk$T_rank_p.y),
+          all(chk$gamma_rank_p.x == chk$gamma_rank_p.y))
+"2022 placebo results match model_comparison_swaps.csv"
+```
+
+## 6. Plots
+
+```{r plot-scores, fig.height = 4, fig.width = 10}
+st <- summary_table
+op <- par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+for (stat in c("D", "T_border", "T_knn")) {
+  s <- st[st$statistic == stat, ]
+  plot(s$test_year, s$estimate, pch = 16, ylim = range(c(s$ci_low, s$ci_high, 0)),
+       xaxt = "n", xlab = "test year", ylab = "difference in WRMSE",
+       main = c(D = "D = P − M0", T_border = "T = M0 − M1 (border)",
+                T_knn = "T = M0 − M1 (k-NN)")[[stat]])
+  axis(1, at = s$test_year)
+  arrows(s$test_year, s$ci_low, s$test_year, s$ci_high,
+         angle = 90, code = 3, length = 0.05)
+  abline(h = 0, lty = 2)
+}
+par(op)
+```
+
+Points are the estimates and bars are the 95% bootstrap CIs; above the
+dashed line, the second model in the title predicts better.
+
+## 7. Save
+
+```{r save}
+dir.create(params$results_dir, showWarnings = FALSE, recursive = TRUE)
+out_r <- function(x, f) write.csv(x, file.path(params$results_dir, f),
+                                  row.names = FALSE)
+out_r(summary_table, "rolling_scores.csv")
+out_r(placebo_results, "rolling_placebo_results.csv")
+out_r(placebo_scores, "rolling_placebo_scores.csv")
+out_r(predictions, "rolling_predictions.csv")
+out_r(boot, "rolling_bootstrap.csv")
+list.files(params$results_dir, pattern = "^rolling_")
+```
