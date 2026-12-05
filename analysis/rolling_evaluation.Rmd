@@ -232,7 +232,7 @@ summary_table |>
   mutate(`95% CI` = sprintf("(%.4f, %.4f)", ci_low, ci_high),
          `% of baseline` = ifelse(is.na(pct), "", sprintf("%+.2f%%", pct))) |>
   select(test_year, statistic, estimate, `95% CI`, `% of baseline`) |>
-  knitr::kable(digits = 4, caption = paste(
+  knitr::kable(digits = 4, row.names = FALSE, caption = paste(
     "WRMSE of each forecast, D = P − M0, T = M0 − M1 and T_P = P − M1,",
     "with paired bootstrap 95% CIs"))
 ```
@@ -372,7 +372,7 @@ placebo_results |>
             T_rank_p, `rate ratio (95% CI)` =
               sprintf("%.3f (%.3f–%.3f)", rate_ratio, rr_low, rr_high),
             gamma_rank_p) |>
-  knitr::kable(digits = 4, caption = sprintf(
+  knitr::kable(digits = 4, row.names = FALSE, caption = sprintf(
     "Real M1 versus %d placebos of each design (placebo columns are medians)",
     params$n_placebos))
 ```
