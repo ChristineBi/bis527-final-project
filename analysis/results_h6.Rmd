@@ -1,0 +1,678 @@
+---
+title: "Forecast Results and Competing-Network Sensitivity Analysis"
+subtitle: "BIS 527 — Results verification, figures, and H6"
+author: "Ruilin Ma"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    number_sections: true
+    self_contained: true
+    code_folding: hide
+    code_download: true
+    theme: default
+    highlight: tango
+    mathjax: null
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  error = FALSE,
+  out.width = "100%"
+)
+
+# Find the project root whether knitting starts in the
+# project folder or in analysis/.
+candidates <- c(
+  getwd(),
+  file.path(getwd(), "..")
+)
+
+found <- file.exists(
+  file.path(
+    candidates,
+    "results_final",
+    "checked_scores.csv"
+  )
+)
+
+if (!any(found)) {
+  stop(
+    "Cannot find results_final/checked_scores.csv. ",
+    "Save this Rmd in the project's analysis folder."
+  )
+}
+
+root <- normalizePath(
+  candidates[which(found)[1]],
+  winslash = "/",
+  mustWork = TRUE
+)
+
+knitr::opts_knit$set(root.dir = root)
+
+out <- file.path(root, "results_final")
+
+csv_names <- c(
+  "checked_scores.csv",
+  "Table1_WRMSE.csv",
+  "TableS1_gains.csv",
+  "results_checks.csv",
+  "Table2_H6.csv",
+  "h6_draws.csv"
+)
+
+image_names <- c(
+  "Figure1_T.png",
+  "FigureS1_WRMSE.png",
+  "FigureS2_vs_P.png"
+)
+
+required_scripts <- file.path(
+  root,
+  "analysis",
+  c("01_results.R", "02_h6.R")
+)
+
+required_files <- c(
+  file.path(out, csv_names),
+  file.path(out, image_names),
+  required_scripts
+)
+
+missing_files <- required_files[
+  !file.exists(required_files)
+]
+
+if (length(missing_files) > 0) {
+  stop(
+    "Missing files:\n",
+    paste(missing_files, collapse = "\n")
+  )
+}
+
+read_result <- function(filename) {
+  read.csv(
+    file.path(out, filename),
+    stringsAsFactors = FALSE
+  )
+}
+
+scores <- read_result("checked_scores.csv")
+wrmse_table <- read_result("Table1_WRMSE.csv")
+gains <- read_result("TableS1_gains.csv")
+checks <- read_result("results_checks.csv")
+h6 <- read_result("Table2_H6.csv")
+h6_draws <- read_result("h6_draws.csv")
+
+stopifnot(
+  nrow(scores) == 27,
+  nrow(gains) == 15,
+  nrow(h6) == 2,
+  nrow(h6_draws) == 400,
+  all(checks$passed),
+  all(h6_draws$converged)
+)
+
+# Recalculate the two H6 rank probabilities.
+h6_rank_checks <- do.call(
+  rbind,
+  lapply(seq_len(nrow(h6)), function(i) {
+
+    z <- h6_draws[
+      h6_draws$extra == h6$extra[i] &
+      h6_draws$fixed == h6$fixed[i],
+    ]
+
+    stopifnot(
+      identical(sort(z$replicate_id), 0:199)
+    )
+
+    real <- z$gamma2[z$replicate_id == 0]
+    null <- z$gamma2[z$replicate_id > 0]
+
+    n_ge <- sum(null >= real)
+
+    recalculated_p <- (
+      1 + n_ge
+    ) / (
+      1 + length(null)
+    )
+
+    stopifnot(
+      n_ge == h6$n_ge[i],
+      abs(recalculated_p - h6$rank_p[i]) < 1e-12
+    )
+
+    data.frame(
+      extra = h6$extra[i],
+      fixed = h6$fixed[i],
+      random_networks = length(null),
+      n_ge = n_ge,
+      recalculated_p = recalculated_p,
+      matches_summary = TRUE
+    )
+  })
+)
+
+# Embed a file in a download link inside the HTML.
+download_link <- function(path) {
+
+  filename <- basename(path)
+
+  encoded <- base64enc::base64encode(
+    path,
+    linewidth = 0
+  )
+
+  sprintf(
+    paste0(
+      '<a download="%s" ',
+      'href="data:application/octet-stream;base64,%s">',
+      '%s</a>'
+    ),
+    filename,
+    encoded,
+    filename
+  )
+}
+
+optional_scripts <- file.path(
+  root,
+  "analysis",
+  c(
+    "03_teammate.R",
+    "04_export_plot_data.R"
+  )
+)
+
+optional_scripts <- optional_scripts[
+  file.exists(optional_scripts)
+]
+
+script_paths <- c(
+  required_scripts,
+  optional_scripts
+)
+
+optional_outputs <- file.path(
+  out,
+  c(
+    "plot_data_WRMSE.csv",
+    "plot_data_T.csv",
+    "plot_data_vs_P.csv",
+    "H6_sessionInfo.txt"
+  )
+)
+
+optional_outputs <- optional_outputs[
+  file.exists(optional_outputs)
+]
+```
+
+# Scope and contribution
+
+This report presents my completed forecast-result checks,
+figures, and H6 competing-network sensitivity analysis.
+
+Christine produced the persistence forecasts and rolling
+evaluation in `analysis/rolling_evaluation.Rmd`.
+My result script uses those saved predictions and bootstrap
+draws to check and present the forecasting results.
+
+My completed work includes:
+
+- checking the evaluation sample, observed outcomes, and
+  persistence predictions;
+- recalculating all 27 forecast point estimates;
+- checking all 27 reported confidence intervals against
+  the saved bootstrap draws;
+- producing three forecast figures;
+- fitting the bidirectional H6 competing-network models
+  and their randomized-network counterparts;
+- preparing result files and code for independent review.
+
+This HTML is assembled from completed outputs.
+Rendering this report does not refit the forecast or H6 models.
+
+# Evaluation and interpretation
+
+The analysis uses 450 Brazilian health regions.
+The outcome is reported congenital syphilis cases per
+1,000 live births.
+
+| Test year | Training years |
+|:----------|:---------------|
+| 2022 | 2014–2021 |
+| 2023 | 2014–2022 |
+| 2024 | 2014–2023 |
+
+The four forecasting methods are:
+
+- **Persistence:** the previous year's observed rate.
+- **M0:** the baseline negative-binomial model.
+- **Border M1:** M0 plus border-neighbor exposure.
+- **k-NN M1:** M0 plus k-NN-neighbor exposure.
+
+M0 includes the region's own lagged log-rate, state effects,
+a linear time trend, and a log-births offset.
+
+The birth-weighted prediction error is:
+
+```text
+WRMSE = sqrt(
+  sum(B * (observed_rate - predicted_rate)^2) / sum(B)
+)
+```
+
+Lower WRMSE indicates better prediction.
+
+The difference statistics are:
+
+```text
+D          = WRMSE(Persistence) - WRMSE(M0)
+T_border   = WRMSE(M0) - WRMSE(Border M1)
+T_knn      = WRMSE(M0) - WRMSE(k-NN M1)
+T_P_border = WRMSE(Persistence) - WRMSE(Border M1)
+T_P_knn    = WRMSE(Persistence) - WRMSE(k-NN M1)
+```
+
+Positive T favors M1 over M0.
+Positive D or T_P favors the fitted model over persistence.
+
+The 95% intervals use 2,000 paired region-bootstrap draws
+per test year. Predictions remain fixed, and all models
+use the same sampled region indices within a draw.
+
+The 2024 data are preliminary.
+
+# Annual forecast errors
+
+```{r annual-wrmse-table}
+knitr::kable(
+  wrmse_table,
+  caption = paste(
+    "Annual WRMSE per 1,000 live births",
+    "with 95% bootstrap intervals."
+  )
+)
+```
+
+```{r annual-wrmse-figure}
+knitr::include_graphics(
+  file.path(out, "FigureS1_WRMSE.png"),
+  rel_path = FALSE
+)
+```
+
+Persistence has the lowest point-estimate WRMSE in 2022
+and 2024. M0 has a slightly lower point estimate than
+persistence in 2023, but their paired difference interval
+includes zero.
+
+Neither M1 model has a lower point-estimate WRMSE than
+persistence in any of the three years.
+
+Comparisons between methods are assessed using the paired
+difference intervals below, rather than overlap between
+the individual WRMSE intervals.
+
+# Prediction gain from adding neighbors
+
+```{r neighbor-gain-table}
+neighbor_gain <- scores[
+  scores$statistic %in% c(
+    "T_border",
+    "T_knn"
+  ),
+]
+
+knitr::kable(
+  neighbor_gain,
+  digits = 4,
+  caption = "Prediction gain relative to M0."
+)
+```
+
+```{r neighbor-gain-figure}
+knitr::include_graphics(
+  file.path(out, "Figure1_T.png"),
+  rel_path = FALSE
+)
+```
+
+All six T confidence intervals include zero.
+The evaluation therefore provides no clear evidence
+that adding either network improves prediction over
+M0 in any test year.
+
+This finding does not establish that the true predictive
+gain is exactly zero.
+
+# Comparison with persistence
+
+```{r persistence-comparison-table}
+persistence_gain <- scores[
+  scores$statistic %in% c(
+    "D",
+    "T_P_border",
+    "T_P_knn"
+  ),
+]
+
+knitr::kable(
+  persistence_gain,
+  digits = 4,
+  caption = "Prediction gain relative to persistence."
+)
+```
+
+```{r persistence-comparison-figure}
+knitr::include_graphics(
+  file.path(out, "FigureS2_vs_P.png"),
+  rel_path = FALSE
+)
+```
+
+In 2022 and 2023, all three persistence-comparison
+intervals include zero.
+
+In 2024, all three intervals lie below zero.
+Under these paired bootstrap comparisons, persistence
+outperforms M0, border M1, and k-NN M1.
+
+Persistence's WRMSE is approximately 7.81% lower than
+M0's in 2024.
+
+# H6 competing-network sensitivity analysis
+
+## Question and method
+
+H6 examines whether links unique to one network add
+positive conditional association after accounting for
+exposure from the other network.
+
+The two directions are:
+
+1. k-NN-only links, conditional on the full border network.
+2. Border-only links, conditional on the full k-NN network.
+
+The analysis uses the **2014–2021 training sample**.
+Its statistic is the coefficient of the additional-network
+exposure, recorded as `gamma2`.
+
+The negative-binomial model includes:
+
+```text
+Cases ~ own_lag + Z_fixed + Z_extra + state + trend
+        + offset(log(births))
+```
+
+Neighbor exposure is based on lagged log-rates.
+Additional exposure is standardized among eligible
+training rows. Regions with no additional neighbors
+receive an additional-exposure value of zero.
+
+For each direction, 199 randomized graphs are generated
+by degree-preserving swaps of the additional edges.
+
+The fixed network remains unchanged. The procedure
+disallows self-loops, duplicate edges, and edges already
+present in the fixed network.
+
+The implementation makes 10 times the number of
+additional edges in swap proposals per randomized graph.
+The full model is refitted for each randomized graph.
+
+The upper-tail rank probability is:
+
+```text
+rank_p = (
+  1 + number of randomized gamma2 values >= real gamma2
+) / (
+  1 + number of randomized networks
+)
+```
+
+Seeds are 20001–20199 for k-NN given border and
+30001–30199 for border given k-NN.
+
+## H6 results
+
+```{r h6-summary-table}
+h6_display <- h6[c(
+  "extra",
+  "fixed",
+  "unique_edges",
+  "nonisolates",
+  "gamma2",
+  "rate_ratio",
+  "n_ge",
+  "rank_p"
+)]
+
+knitr::kable(
+  h6_display,
+  digits = 5,
+  caption = "Bidirectional H6 results."
+)
+```
+
+Here, `extra` identifies the additional network,
+`fixed` identifies the conditioning network, and
+`nonisolates` is the number of regions with at least
+one additional neighbor.
+
+The two rank probabilities are:
+
+- **k-NN given border: 0.37**
+- **Border given k-NN: 0.93**
+
+Neither direction provides evidence of additional positive
+conditional association under the specified random-network
+comparison.
+
+H6 does not establish that the networks are equivalent,
+and it does not determine which network predicts better.
+
+The networks share 1,024 edges. Approximately 82.1% of
+border edges also occur in the k-NN network, limiting
+the distinct information available for this comparison.
+
+## H6 ranking verification
+
+```{r h6-rank-check-table}
+knitr::kable(
+  h6_rank_checks,
+  digits = 3,
+  caption = "Rank probabilities recalculated from h6_draws.csv."
+)
+```
+
+All 400 H6 fit records are marked as converged:
+two real-network fits and 398 randomized-network fits.
+
+# Completed result checks
+
+```{r completed-check-table}
+knitr::kable(
+  checks,
+  caption = "Checks recorded by analysis/01_results.R."
+)
+```
+
+The saved check records confirm that the sample and
+outcomes, persistence predictions, 27 point estimates,
+and 27 interval endpoints passed the implemented checks.
+
+The interval checks use saved bootstrap draws.
+Independent regeneration of the 6,000 draws is assigned
+to the final reviewer.
+
+# Limitations and remaining review
+
+- The 2024 data are preliminary.
+- Bootstrap intervals hold fitted predictions fixed and
+  omit model-refitting uncertainty.
+- The region bootstrap does not account for spatial
+  dependence between regions.
+- H6 uses one training period and an upper-tail coefficient
+  comparison.
+- The random-network results depend on the chosen graph
+  reference distribution and finite edge-swap procedure.
+- The observational network associations should not be
+  interpreted as causal spillover effects.
+
+The final reviewer will independently check bootstrap
+calculations and annual placebo rankings, prepare the
+remaining placebo and association displays, and review
+the H6 implementation and interpretation.
+
+If `03_teammate.R` is included below, it is a prepared
+review script. Its inclusion does not indicate that the
+independent review has been completed.
+
+# Complete numerical data
+
+## Data used in the three forecast figures
+
+```{r complete-plot-data}
+knitr::kable(
+  scores,
+  digits = 6,
+  caption = "All 27 plotted estimates and interval endpoints."
+)
+```
+
+The figure-to-statistic mapping is:
+
+| Figure | Statistics |
+|:-------|:-----------|
+| Annual WRMSE | P, M0, M1_border, M1_knn |
+| Neighbor gain | T_border, T_knn |
+| Persistence comparison | D, T_P_border, T_P_knn |
+
+Full-precision CSV downloads are provided below.
+
+## Gain and percentage table
+
+```{r percentage-table}
+knitr::kable(
+  gains,
+  digits = 4,
+  caption = "Differences, intervals, and percentage measures."
+)
+```
+
+Percentage denominators in this existing table are:
+
+- T_border and T_knn: M0 WRMSE.
+- T_P_border and T_P_knn: persistence WRMSE.
+- D: M0 WRMSE.
+
+Thus, the negative D percentage in 2024 corresponds to
+persistence having lower error than M0.
+
+## All H6 fit records
+
+```{r complete-h6-records, results='asis'}
+cat(
+  '<details>',
+  '<summary>Click to show all 400 H6 fit records</summary>',
+  '<div style="max-height:500px; overflow:auto;">',
+  sep = "\n"
+)
+
+cat(
+  knitr::kable(
+    h6_draws,
+    format = "html",
+    digits = 6
+  )
+)
+
+cat(
+  "</div>",
+  "</details>",
+  sep = "\n"
+)
+```
+
+# Download result files and scripts
+
+The links below contain the files inside this HTML.
+Download the HTML and open it in a browser to use them.
+
+```{r embedded-downloads, results='asis'}
+download_files <- unique(c(
+  file.path(out, csv_names),
+  file.path(out, image_names),
+  script_paths,
+  optional_outputs
+))
+
+cat("<ul>\n")
+
+for (f in download_files) {
+  cat(
+    "<li>",
+    download_link(f),
+    "</li>\n",
+    sep = ""
+  )
+}
+
+cat("</ul>\n")
+```
+
+The Code menu also provides the R Markdown source
+through its Download Rmd option.
+
+# Reproduction and full source code
+
+Run the following commands from the GitHub project root
+to regenerate the analysis outputs:
+
+```{r reproduction-commands, eval=FALSE, echo=TRUE}
+source("analysis/01_results.R")
+source("analysis/02_h6.R")
+```
+
+The H6 script requires MASS and the original repository
+panel and network files.
+
+The code listings below are read from the actual saved
+scripts. They are displayed here without being executed.
+
+```{r full-source-code, results='asis'}
+for (f in script_paths) {
+
+  cat(
+    "\n\n## ",
+    basename(f),
+    "\n\n",
+    sep = ""
+  )
+
+  cat("```r\n")
+
+  cat(
+    paste(
+      readLines(
+        f,
+        warn = FALSE,
+        encoding = "UTF-8"
+      ),
+      collapse = "\n"
+    )
+  )
+
+  cat("\n```\n\n")
+}
+```
+
