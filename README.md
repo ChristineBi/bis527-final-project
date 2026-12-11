@@ -111,3 +111,23 @@ panel = con.sql("SELECT * FROM panel").df()
 - `tests/test_tabnet.py` checks the TabNet parsing against saved real
   pages and runs without internet; `tests/test_data.py` checks the built
   database; `tests/test_region.py` checks the health-region panel.
+
+## Running the analysis (final report)
+
+After `python run_pipeline.py` has written `data/shared/region_panel.csv`,
+run these from the repository root, in this order:
+
+| Step | File | What it makes |
+|---|---|---|
+| 1 | `analysis/border_network.Rmd` | border and k-NN networks in `data/shared/networks_r/`, midpoint 2022 results |
+| 2 | `analysis/rolling_evaluation.Rmd` | persistence, M0 and M1 forecasts for 2022–2024, bootstrap intervals, placebo tests (`rolling_*.csv`) |
+| 3 | `analysis/simulation_check.Rmd` | simulation study (`simulation_check.csv`, `simulation_cross.csv`) |
+| 4 | `analysis/01_results.R` | Table 1 and independent forecast checks in `results_final/` |
+| 5 | `analysis/02_h6.R` | competing-network test, Table 5 (`h6_draws.csv`, `Table2_H6.csv`) |
+| 6 | `analysis/03_teammate.R` | association, placebo and simulation tables (Tables 2–4) and placebo figures |
+| 7 | `analysis/notrend_check.R` | M0 and M1 refit without the time trend (`notrend_*.csv`) |
+
+`.Rmd` files can be knitted in RStudio or with `rmarkdown::render("analysis/<file>.Rmd")`,
+and `.R` files run with `Rscript analysis/<file>.R`.
+`analysis/results_h6.Rmd` is a write-up of steps 4–5.
+Steps 1–7 write to `data/shared/results_r/` and `results_final/`, and the saved copies there are the ones used in the report.
